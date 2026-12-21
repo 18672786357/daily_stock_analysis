@@ -23,6 +23,9 @@ class TestSearXNGSearchProvider(unittest.TestCase):
 
     def setUp(self) -> None:
         SearXNGSearchProvider.reset_public_instance_cache()
+        # Clear penalized-instance state if the provider implements it.
+        if hasattr(SearXNGSearchProvider, "_penalized_instances"):
+            SearXNGSearchProvider._penalized_instances.clear()
 
     def _create_provider(
         self,
@@ -143,6 +146,44 @@ class TestSearXNGSearchProvider(unittest.TestCase):
 
         self.assertTrue(resp.success)
         self.assertEqual(resp.results, [])
+
+    @patch("src.search_service._get_with_retry")
+    def test_unavailable_or_invalid_instance_cannot_confirm_zero_hits(self, mock_get):
+        for payload in [
+            {"results": [], "unresponsive_engines": [["example", "timeout"]]},
+            {"error": "internal detail", "results": []},
+            {"results": None},
+            {},
+        ]:
+            with self.subTest(payload=payload):
+                mock_get.return_value = self._response(json_payload=payload)
+                result = self._create_provider(["https://searx.example.org"]).search("query")
+                self.assertFalse(result.success)
+                self.assertNotIn("internal detail", result.error_message or "")
+
+    @patch("src.search_service._get_with_retry")
+    def test_partial_engine_failure_preserves_usable_hits(self, mock_get):
+        mock_get.return_value = self._response(json_payload={
+            "results": [{"title": "Usable", "url": "https://example.org"}],
+            "unresponsive_engines": [["other", "timeout"]],
+        })
+        result = self._create_provider(["https://searx.example.org"]).search("query")
+        self.assertTrue(result.success)
+        self.assertEqual([item.title for item in result.results], ["Usable"])
+
+    @patch("src.search_service._get_with_retry")
+    def test_unresponsive_empty_instance_tries_next_instance(self, mock_get):
+        mock_get.side_effect = [
+            self._response(json_payload={
+                "results": [], "unresponsive_engines": [["example", "timeout"]],
+            }),
+            self._response(json_payload={"results": [], "unresponsive_engines": []}),
+        ]
+        provider = self._create_provider(["https://searx.example.org", "https://backup.example.org"])
+        result = provider.search("query")
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertTrue(result.success)
+        self.assertEqual(result.results, [])
 
     @patch("src.search_service._get_with_retry")
     def test_filters_before_applying_max_results(self, mock_get):
@@ -308,26 +349,26 @@ class TestSearXNGSearchProvider(unittest.TestCase):
         mock_retry_get.assert_not_called()
 
     @patch("src.search_service.requests.get")
-    def test_public_mode_limits_failover_to_three_instances(self, mock_get):
+    def test_public_mode_limits_failover_to_max_attempts_instances(self, mock_get):
         feed_urls = [
-            "https://public-1.example/",
-            "https://public-2.example/",
-            "https://public-3.example/",
-            "https://public-4.example/",
+            f"https://public-{i}.example/"
+            for i in range(1, SearXNGSearchProvider.PUBLIC_INSTANCES_MAX_ATTEMPTS + 2)
         ]
+        max_attempts = SearXNGSearchProvider.PUBLIC_INSTANCES_MAX_ATTEMPTS
         mock_get.side_effect = [
             self._response(json_payload=self._public_feed(feed_urls)),
-            self._response(status_code=500, text="bad-1", headers={"content-type": "text/plain"}),
-            self._response(status_code=500, text="bad-2", headers={"content-type": "text/plain"}),
-            self._response(status_code=500, text="bad-3", headers={"content-type": "text/plain"}),
+        ] + [
+            self._response(status_code=500, text=f"bad-{i}", headers={"content-type": "text/plain"})
+            for i in range(1, max_attempts + 1)
         ]
 
         provider = self._create_provider(use_public_instances=True)
         resp = provider.search("query", max_results=5)
 
         self.assertFalse(resp.success)
-        self.assertEqual(mock_get.call_count, 4)
-        self.assertIn("https://public-3.example/search", mock_get.call_args_list[3][0][0])
+        self.assertEqual(mock_get.call_count, 1 + max_attempts)
+        last_search_url = mock_get.call_args_list[-1][0][0]
+        self.assertIn(f"https://public-{max_attempts}.example/search", last_search_url)
 
     @patch("src.search_service.requests.get")
     def test_public_mode_rotates_start_instance_across_requests(self, mock_get):
@@ -437,6 +478,13 @@ class TestSearXNGSearchProvider(unittest.TestCase):
 
         self.assertTrue(service.is_available)
         self.assertTrue(any(provider.name == "SearXNG" for provider in service._providers))
+
+    def test_search_service_does_not_add_public_searxng_provider_by_default(self):
+        service = SearchService()
+
+        self.assertFalse(service.is_available)
+        self.assertFalse(any(provider.name == "SearXNG" for provider in service._providers))
+        self.assertFalse(service._constructor_kwargs["searxng_public_instances_enabled"])
 
 
 if __name__ == "__main__":
